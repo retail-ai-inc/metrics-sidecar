@@ -1,8 +1,7 @@
 module metrics-sidecar
 
-go 1.18
+go 1.27.3
 
-require (
-	github.com/prometheus/procfs v0.8.0
-	golang.org/x/sys v0.0.0-20220520151302-bc2c85ada10a // indirect
-)
+require github.com/prometheus/procfs v0.23.0
+
+require golang.org/x/sys v0.50.0 // indirect
