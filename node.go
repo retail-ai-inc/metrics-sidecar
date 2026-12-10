@@ -59,22 +59,15 @@ func findPodPIDs(wanted map[string]podInfo) map[string]int {
 	return pids
 }
 
-// readPodConns reads IPv4 and IPv6 connections from the network namespace of pid.
+// readPodConns reads IPv4 connections from the network namespace of pid, like sidecar mode.
+// tcp6 is skipped: our Pods have no IPv6 peers, so it only holds `::` listeners and IPv4-mapped
+// inbound connections, which in istio Pods duplicate the envoy side already counted in tcp.
 func readPodConns(pid int) (procfs.NetTCP, error) {
 	fs, err := procfs.NewFS(filepath.Join(procRoot, strconv.Itoa(pid)))
 	if err != nil {
 		return nil, err
 	}
-	tcp, err := fs.NetTCP()
-	if err != nil {
-		return nil, err
-	}
-	// tcp6 is missing when IPv6 is disabled in the kernel
-	tcp6, err := fs.NetTCP6()
-	if err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	return append(tcp, tcp6...), nil
+	return fs.NetTCP()
 }
 
 type metricFamily struct {

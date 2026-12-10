@@ -34,7 +34,7 @@ func fakeProc(t *testing.T) string {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "sys/net/ipv4/ip_local_port_range"), "32768\t60999\n")
 
-	// pod A (systemd cgroup driver): pause + app container, only IPv4 and IPv6 files
+	// pod A (systemd cgroup driver): pause + app container, IPv4 and IPv6 files
 	writeFile(t, filepath.Join(root, "100/cgroup"), "0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podaaaaaaaa_1111_2222_3333_444444444444.slice/cri-containerd-abc.scope\n")
 	writeFile(t, filepath.Join(root, "100/net/tcp"), podTCP)
 	writeFile(t, filepath.Join(root, "100/net/tcp6"), podTCP6)
@@ -79,7 +79,7 @@ func TestCollectNodeMetrics(t *testing.T) {
 		`port_used{` + a + `,remote_addr="0.0.0.0 [0:unknown]",state="LISTEN"} 1`,
 		`port_used{` + a + `,remote_addr="10.0.0.9 [6379:redis]",state="ESTABLISHED"} 1`,
 		`port_used{` + a + `,remote_addr="10.0.0.9 [6379:redis]",state="TIME_WAIT"} 1`,
-		`port_used{` + a + `,remote_addr="OTHER",state="ESTABLISHED"} 1`, // from tcp6
+		`port_usage{` + a + `} 0.010626`, // 3 / 28232, tcp6 not counted
 		`port_total{namespace="gulab",pod_name="gulab-1",app="gulab"} 28232`,
 		`port_collector_pods{result="collected"} 2`,
 		`port_collector_pods{result="missing"} 1`,
@@ -87,6 +87,9 @@ func TestCollectNodeMetrics(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in output:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, `remote_addr="OTHER"`) {
+		t.Errorf("tcp6 connections must not be counted:\n%s", out)
 	}
 	if strings.Count(out, "# TYPE port_used gauge") != 1 {
 		t.Errorf("expected one TYPE line per metric family:\n%s", out)

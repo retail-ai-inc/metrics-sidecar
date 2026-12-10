@@ -19,7 +19,7 @@ The collector runs with `hostPID: true`, so it can see every process on the node
 
 1. It lists the Running Pods on its node from the API server every 30 seconds (`hostNetwork` Pods are skipped).
 2. On each scrape it walks `/proc` and maps processes to Pods via the Pod UID in `/proc/<pid>/cgroup`.
-3. All containers in a Pod share one network namespace, so it reads `/proc/<pid>/net/tcp` and `tcp6` of one process per Pod.
+3. All containers in a Pod share one network namespace, so it reads `/proc/<pid>/net/tcp` (IPv4 only, same as sidecar mode) of one process per Pod.
 
 App Pods need no extra container, label or Service. New Pods and new nodes are covered automatically.
 
@@ -85,7 +85,7 @@ port_collector_pods{result="missing"} 0
 - `app` is taken from the Pod label `app.kubernetes.io/name`, `app` or `app.kubernetes.io/instance`.
 
 Differences from sidecar mode:
-- IPv6 connections (`tcp6`) are counted as well, so `port_used` and `port_usage` are higher for Pods that accept connections on `::`.
+- `tcp6` is not read, as in sidecar mode. It holds no real IPv6 peers in our clusters, only `::` listeners and IPv4-mapped inbound connections, which in istio Pods would count each inbound connection twice.
 - `port_total` is the collector's own `ip_local_port_range`; Pods that override this sysctl are not detected.
 
 # Sidecar Mode (Legacy)
