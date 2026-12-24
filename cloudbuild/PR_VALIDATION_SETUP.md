@@ -15,11 +15,13 @@ The production trigger does not reference `cloudbuild/cloudbuild.yaml`, so updat
 
 There are no registry push steps, release branch tags, deployment steps, custom substitutions, or secrets in this configuration. It uses Cloud Logging, so a user-managed build service account must be allowed to write logs.
 
-## Proposed GCP setup — approval required
+## GCP setup and approval boundary
 
-No GCP resources or IAM bindings have been changed. Before applying the following setup, obtain explicit approval for the target project, service account, permissions, trigger, and validation build. The currently inspected project hosts production builds; select an owner-approved CI/development project if available.
+The dedicated `metrics-sidecar-pr-validation` trigger and `metrics-sidecar-pr-ci` service account were provisioned in the owner-approved project after explicit approval. The account has only the project-level `roles/logging.logWriter` grant. All eight pre-existing global triggers were compared before and after provisioning and remained unchanged.
 
-The proposed changes are:
+The owner also approved one validation build. `gcloud builds triggers run` cannot start a GitHub pull-request trigger, so validation starts through the normal PR event. The repository member's setup-documentation update generates that event without changing application code. Additional IAM roles, changes to existing production triggers, and extra manual validation runs are outside that approval.
+
+Creating equivalent resources in another project, broadening permissions, or changing existing infrastructure requires explicit approval. The configuration is:
 
 | Setting | Proposed value |
 | --- | --- |
@@ -27,7 +29,7 @@ The proposed changes are:
 | Region | `global` for the existing first-generation GitHub integration |
 | Service account | `metrics-sidecar-pr-ci@<approved-project>.iam.gserviceaccount.com` |
 | Project role | `roles/logging.logWriter` only |
-| Source access | If checkout requires a Cloud Storage source archive, request separate approval for bucket-scoped `roles/storage.objectViewer` on the necessary source bucket; do not grant project-wide storage access |
+| Source access | No storage role granted; if checkout requires a Cloud Storage source archive, request separate approval for bucket-scoped `roles/storage.objectViewer` on the necessary source bucket; do not grant project-wide storage access |
 | Trigger name | `metrics-sidecar-pr-validation` |
 | Repository | `retail-ai-inc/metrics-sidecar` |
 | Event/filter | Pull requests targeting `^develop$` |
@@ -36,7 +38,7 @@ The proposed changes are:
 | Check reporting | `--include-logs-with-status` |
 | Existing release trigger | No changes |
 
-After the account/permissions are provisioned with approval, create the trigger using the approved project. This command is documentation, not an action already taken:
+The equivalent creation command is shown for reference. Do not rerun it against a different project or change existing infrastructure without approval:
 
 ```sh
 gcloud builds triggers create github \
@@ -54,4 +56,4 @@ gcloud builds triggers create github \
 
 The provisioning/running identity needs the relevant Cloud Build permissions and `iam.serviceAccounts.actAs` on this account. Do not grant deployment, registry-write, Secret Manager, or production build-account access to the PR service account. If an existing GitHub connection is unavailable in the approved project, its setup also requires approval.
 
-After approval, validate the trigger against the updated PR commit and confirm both build steps finish successfully and a Cloud Build check is attached to the same commit on GitHub. A local Docker build does not establish that a remote Cloud Build run occurred.
+Validate the trigger against the updated PR commit and confirm both build steps finish successfully and a Cloud Build check is attached to the same commit on GitHub. A local Docker build does not establish that a remote Cloud Build run occurred. Read the actual Cloud Build result before declaring remote validation successful.

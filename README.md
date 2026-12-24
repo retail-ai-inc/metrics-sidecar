@@ -94,7 +94,7 @@ docker build -t metrics-sidecar:security .
 
 Image signing/provenance, repository branch protections, build-trigger trust/IAM, and production deployment require controls outside this checkout. Use the built image's immutable digest in deployment manifests.
 
-A validation-only config is prepared at [cloudbuild/pull-request.yaml](cloudbuild/pull-request.yaml). It builds/tests the image and runs govulncheck without publishing images or deploying; it requires a matching trigger before it can run automatically. A checked-in build config does not create a Cloud Build trigger. See [PR validation setup](cloudbuild/PR_VALIDATION_SETUP.md) for the observed trigger mismatch, the proposed GitHub PR trigger, and the GCP changes requiring explicit approval. The existing production trigger is separate.
+Pull-request validation is configured through [cloudbuild/pull-request.yaml](cloudbuild/pull-request.yaml) and the dedicated `metrics-sidecar-pr-validation` GitHub trigger. It builds/tests the image and runs govulncheck without publishing images or deploying. A checked-in build config alone does not create a Cloud Build trigger. See [PR validation setup](cloudbuild/PR_VALIDATION_SETUP.md) for the provisioned PR trigger, its limited service account, and the approval boundary for GCP changes. The existing production trigger is separate.
 
 ## Metrics
 
