@@ -1,0 +1,19 @@
+# Validation only: keep PR builds independent of release tags and registry pushes.
+# The GitHub PR trigger and its service account are configured separately.
+options:
+  machineType: E2_HIGHCPU_8
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+- id: build-and-test
+  name: gcr.io/cloud-builders/docker@sha256:437b6f5371dbf48293e0c5188fb2fe2a3ac2413359b643dcff6d24c099dc7dc6
+  # The Dockerfile runs go test -race and go vet before compiling the image.
+  args: ['build', '--tag', 'metrics-sidecar:pr-$BUILD_ID', '.']
+
+- id: govulncheck
+  name: golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a
+  entrypoint: go
+  args: ['run', 'golang.org/x/vuln/cmd/govulncheck@v1.9.0', './...']
+
+tags: [metrics-sidecar, pull-request]
+timeout: 2400s
