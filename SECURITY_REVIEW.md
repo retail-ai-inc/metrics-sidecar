@@ -8,14 +8,14 @@ The findings below describe the original reviewed commit. The subsequent impleme
 
 ## Remediation implemented in this working tree
 
-- Added an explicit HTTP server with header/read/write/idle deadlines and a 16 KiB header limit; only GET/HEAD are accepted. GET collection is limited to one operation, with a five-second success/failure cache and a ten-second cooperative context budget. Replaced quadratic sidecar string concatenation.
+- Added an explicit HTTP server with header/read/write/idle deadlines and a 16 KiB header limit; only GET/HEAD are accepted. GET collection is limited to one operation, with a five-second cache and a ten-second cooperative context budget. The availability follow-up shares collection across up to 32 waiting requests, isolates client cancellation, and releases collection/waiter slots before writing responses. Replaced quadratic sidecar string concatenation.
 - Added configurable bind address, optional constant-time bearer-token authentication from a mounted file, and optional TLS 1.2+ serving. Added an internal-Service deployment template and an ingress NetworkPolicy selecting the monitoring namespace and scraper Pods together.
-- Replaced the TCP reader's 4 GiB allowance with a 16 MiB bounded, cancellable-between-reads IPv4 parser. Added a 1,024-destination budget per Pod, overflow aggregation and a gauge, unknown-state handling, node-response bounds, and Pod identity rechecks. Read failures now fail the scrape instead of generating fabricated usage data.
-- Paginated Pod discovery with a combined 16 MiB/ten-second response budget and rejection of uninitialized or older-than-two-minutes discovery data.
+- Replaced the TCP reader's 4 GiB allowance with a 16 MiB bounded, cancellable-between-reads IPv4 parser. Added a 1,024-destination budget per Pod, overflow aggregation and a gauge, unknown-state handling, node-response bounds, and Pod identity rechecks. The availability follow-up retains the busiest destinations, compacts destination detail before omitting Pods under response pressure, and reports detail/response limits explicitly. A node Pod read failure is isolated to that Pod; sidecar read failures and genuine collection deadlines still fail the scrape instead of generating fabricated usage data.
+- Paginated Pod discovery with a combined 16 MiB/ten-second response budget. Initial discovery is required; later API outages preserve live TCP collection for known Pod UIDs and expose stale-discovery and last-refresh gauges instead of failing every node measurement after two minutes. New Pods remain undiscovered during the outage.
 - Updated the module/builder to Go 1.27.5, pinned builder/runtime/Cloud Build images by registry-resolved digest, switched to a static non-root runtime image, and added tests/vet to the Docker build. Cloud Build now runs pinned govulncheck and passes Docker arguments directly without Bash. Added dependency-update configuration.
 - Added list-only Pod RBAC, a dedicated deployment namespace, resource limits, dropped capabilities, no privilege escalation, RuntimeDefault seccomp, and a read-only root filesystem. The node template deliberately overrides the image's non-root default with UID 0 and hostPID; validate the minimum procfs permissions in staging.
 
-Validation after remediation:
+Initial validation before the availability follow-up:
 
 | Check | Result |
 | --- | --- |
@@ -28,7 +28,17 @@ Validation after remediation:
 | Trivy offline filesystem secret/config scan | No secrets reported. Docker root/floating-tag warnings resolved. Remaining findings are the documented node-mode root/hostPID exception and generic missing Docker HEALTHCHECK warning. |
 | YAML parsing, build/deployment policy assertions, and `git diff --check` | Passed. |
 
-Deployment templates have not been applied. Replace their image reference and scraper selectors, verify NetworkPolicy enforcement and node procfs access, and configure TLS/authentication for your trust boundary before rollout. Repository branch protections, production trigger/IAM settings, image signing policy, and organization-wide governance remain external follow-up work. The historical findings below retain the original commit's source line references.
+Deployment templates have not been applied. Existing Helm deployments must incorporate the settings into their current release; `deploy/node.yaml` is reference-only and must not be applied alongside that release. Verify NetworkPolicy enforcement, node procfs access, and exactly one intended collector per node. Configure TLS/authentication for the deployment's trust boundary. The initial remote Cloud Build success applies to commit `154c8ed`; the owner separately approved committing/pushing the availability follow-up and one additional Cloud Build validation. Check the follow-up commit's actual CI result before treating its remote validation as successful. The historical findings below retain the original commit's source line references.
+
+### Local availability follow-up verification
+
+- `go test -race ./...` and `go vet ./...`: passed. Regressions cover owner/waiter cancellation, shared collection and waiter saturation, slow response writes, stale discovery health, busiest-destination retention, response compaction, explicit omissions, and isolation of a Pod read failure.
+- `docker build -t metrics-sidecar:availability-review .`: passed, including Linux race-enabled tests and vet.
+- `govulncheck ./...`: no vulnerabilities found.
+- `BenchmarkGroupConnectionsHighCardinality`: 65,536 distinct destinations took approximately 57 ms and allocated approximately 19 MB per iteration on an Apple M3. This measures one grouping operation, not an entire node scrape or peak resident memory, and is not production capacity validation.
+- `git diff --check`: passed. The local checks did not change GCP resources, modify a Helm release, or start Cloud Build. The approved push will start one additional validation build; it does not change existing production triggers.
+
+Remaining tradeoffs: the 16 MiB TCP input cap can still omit the affected Pod; a real collection deadline or failed initial discovery can still fail a scrape. Discovery outages prevent discovery of new Pods. Aggregate output preserves connection totals only for the tables successfully read; missing and response-limited diagnostics must be alerted on. Validate budgets and resource settings against real node workloads before rollout.
 
 ## Findings and proposed changes
 

@@ -53,6 +53,31 @@ func TestDestinationBudgetPreservesTotalsAndUnknownStates(t *testing.T) {
 	}
 }
 
+func TestDestinationBudgetKeepsBusiestDestinations(t *testing.T) {
+	conns := []tcpConnection{{RemAddr: net.ParseIP("10.0.0.1"), RemPort: 80, St: 1}}
+	for range 5 {
+		conns = append(conns, tcpConnection{RemAddr: net.ParseIP("10.0.0.9"), RemPort: 6379, St: 1})
+	}
+	groups, overflow, err := groupConnections(context.Background(), conns, 1)
+	if err != nil || groups["10.0.0.9 [6379:redis]"]["ESTABLISHED"] != 5 || groups["OTHER"]["ESTABLISHED"] != 1 || overflow != 1 {
+		t.Fatalf("busy late destination lost: groups=%v overflow=%d error=%v", groups, overflow, err)
+	}
+}
+
+func BenchmarkGroupConnectionsHighCardinality(b *testing.B) {
+	conns := make([]tcpConnection, 65536)
+	for i := range conns {
+		conns[i] = tcpConnection{RemAddr: net.IPv4(10, byte(i>>16), byte(i>>8), byte(i)), RemPort: 80, St: 1}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, _, err := groupConnections(context.Background(), conns, maxRemoteDestinations); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestSidecarCollectionFailureAndExposition(t *testing.T) {
 	previous := procRoot
 	procRoot = fakeProc(t)

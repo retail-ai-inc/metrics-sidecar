@@ -84,17 +84,30 @@ func (c *podCache) run(interval time.Duration) {
 	}
 }
 
-func (c *podCache) snapshot() (map[string]podInfo, error) {
+type podSnapshot struct {
+	pods        map[string]podInfo
+	lastSuccess time.Time
+}
+
+func (s podSnapshot) discoveryMetrics(now time.Time) string {
+	stale := 0
+	if now.Sub(s.lastSuccess) > 2*time.Minute {
+		stale = 1
+	}
+	return fmt.Sprintf("# HELP port_collector_pod_cache_last_success_timestamp_seconds Last successful Pod discovery refresh\n# TYPE port_collector_pod_cache_last_success_timestamp_seconds gauge\nport_collector_pod_cache_last_success_timestamp_seconds %d\n# HELP port_collector_pod_cache_stale Pod discovery has not refreshed within two minutes\n# TYPE port_collector_pod_cache_stale gauge\nport_collector_pod_cache_stale %d\n", s.lastSuccess.Unix(), stale)
+}
+
+func (c *podCache) snapshot() (podSnapshot, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.lastSuccess.IsZero() || time.Since(c.lastSuccess) > 2*time.Minute {
-		return nil, fmt.Errorf("Pod cache has no recent successful API refresh")
+	if c.lastSuccess.IsZero() {
+		return podSnapshot{}, fmt.Errorf("Pod discovery has not succeeded yet")
 	}
 	pods := make(map[string]podInfo, len(c.pods))
 	for uid, p := range c.pods {
 		pods[uid] = p
 	}
-	return pods, nil
+	return podSnapshot{pods: pods, lastSuccess: c.lastSuccess}, nil
 }
 
 type podList struct {

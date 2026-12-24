@@ -52,8 +52,30 @@ func TestMetricsAccessControlAndCache(t *testing.T) {
 	}
 }
 
-func TestMetricsCollectionConcurrencyLimit(t *testing.T) {
+type observedContext struct {
+	context.Context
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (c *observedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.entered) })
+	return c.Context.Done()
+}
+
+func awaitSignal(t *testing.T, signal <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for request progress")
+	}
+}
+
+func TestMetricsCollectionSharingAndWaiterLimit(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	releaseCollection := func() { releaseOnce.Do(func() { close(release) }) }
 	var calls atomic.Int32
 	h := newMetricsHandler(func(context.Context) (string, error) {
 		calls.Add(1)
@@ -68,24 +90,33 @@ func TestMetricsCollectionConcurrencyLimit(t *testing.T) {
 		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/metrics", nil))
 	}()
 	defer first.Wait()
-	defer close(release)
+	defer releaseCollection()
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
 		t.Fatal("collector did not start")
 	}
 	var clients sync.WaitGroup
-	for range 32 {
+	for range maxCollectionWaiters {
+		ctx := &observedContext{Context: context.Background(), entered: make(chan struct{})}
 		clients.Add(1)
 		go func() {
 			defer clients.Done()
 			w := httptest.NewRecorder()
-			h.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
-			if w.Code != 503 || w.Header().Get("Retry-After") == "" {
-				t.Errorf("overlapping request: status %d, headers %v", w.Code, w.Header())
+			h.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil).WithContext(ctx))
+			if w.Code != 200 || w.Body.String() != "metric 1\n" {
+				t.Errorf("overlapping request: status %d, body %q", w.Code, w.Body.String())
 			}
 		}()
+		awaitSignal(t, ctx.entered)
 	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	if w.Code != 503 || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("waiter limit not enforced: %d", w.Code)
+	}
+	// Release before waiting for shared results; the collection runs just once.
+	releaseCollection()
 	clients.Wait()
 	if calls.Load() != 1 {
 		t.Fatalf("collector called %d times, want 1", calls.Load())
@@ -111,13 +142,20 @@ func TestMetricsDeadlineAndFailureBackoff(t *testing.T) {
 	}
 }
 
-func TestMetricsCancellation(t *testing.T) {
+func TestClientCancellationDoesNotPoisonSharedCollection(t *testing.T) {
 	started := make(chan struct{})
+	release := make(chan struct{})
 	done := make(chan struct{})
+	var calls atomic.Int32
 	h := newMetricsHandler(func(ctx context.Context) (string, error) {
+		calls.Add(1)
 		close(started)
-		<-ctx.Done()
-		return "", ctx.Err()
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-release:
+			return "metric 1\n", nil
+		}
 	}, "", time.Minute, time.Minute)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -132,11 +170,92 @@ func TestMetricsCancellation(t *testing.T) {
 		t.Fatal("collector did not start")
 	}
 	cancel()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("collection did not stop after cancellation")
+	followerCtx := &observedContext{Context: context.Background(), entered: make(chan struct{})}
+	follower := httptest.NewRecorder()
+	followerDone := make(chan struct{})
+	go func() {
+		defer close(followerDone)
+		h.ServeHTTP(follower, httptest.NewRequest("GET", "/metrics", nil).WithContext(followerCtx))
+	}()
+	awaitSignal(t, followerCtx.entered)
+	close(release)
+	awaitSignal(t, done)
+	awaitSignal(t, followerDone)
+	if follower.Code != 200 || follower.Body.String() != "metric 1\n" {
+		t.Fatalf("client cancellation affected another scraper: %d %q", follower.Code, follower.Body.String())
 	}
+	cached := httptest.NewRecorder()
+	h.ServeHTTP(cached, httptest.NewRequest("GET", "/metrics", nil))
+	if cached.Code != 200 || calls.Load() != 1 {
+		t.Fatalf("shared result not cached: status=%d calls=%d", cached.Code, calls.Load())
+	}
+}
+
+type blockedResponseWriter struct {
+	*httptest.ResponseRecorder
+	started, release chan struct{}
+}
+
+func (w *blockedResponseWriter) Write(p []byte) (int, error) {
+	close(w.started)
+	<-w.release
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *blockedResponseWriter) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
+
+func TestSlowReaderDoesNotHoldCollectionSlot(t *testing.T) {
+	var calls atomic.Int32
+	h := newMetricsHandler(func(context.Context) (string, error) {
+		calls.Add(1)
+		return "metric 1\n", nil
+	}, "", time.Nanosecond, time.Second)
+	w := &blockedResponseWriter{ResponseRecorder: httptest.NewRecorder(), started: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	}()
+	defer func() { close(w.release); awaitSignal(t, done) }()
+	awaitSignal(t, w.started)
+	next := httptest.NewRecorder()
+	nextDone := make(chan struct{})
+	go func() {
+		defer close(nextDone)
+		h.ServeHTTP(next, httptest.NewRequest("GET", "/metrics", nil))
+	}()
+	awaitSignal(t, nextDone)
+	if next.Code != 200 || calls.Load() != 2 {
+		t.Fatalf("slow response held collection slot: status=%d calls=%d", next.Code, calls.Load())
+	}
+}
+
+func TestCancelledWaiterDoesNotCancelCollection(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	h := newMetricsHandler(func(context.Context) (string, error) {
+		close(started)
+		<-release
+		return "metric 1\n", nil
+	}, "", time.Minute, time.Second)
+	ownerDone := make(chan struct{})
+	go func() {
+		defer close(ownerDone)
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/metrics", nil))
+	}()
+	awaitSignal(t, started)
+	defer func() { close(release); awaitSignal(t, ownerDone) }()
+	ctx, cancel := context.WithCancel(context.Background())
+	observed := &observedContext{Context: ctx, entered: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/metrics", nil).WithContext(observed))
+	}()
+	awaitSignal(t, observed.entered)
+	cancel()
+	awaitSignal(t, done)
 }
 
 func TestServerRejectsSlowHeaders(t *testing.T) {

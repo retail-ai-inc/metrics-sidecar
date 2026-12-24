@@ -99,3 +99,77 @@ func TestCollectNodeMetrics(t *testing.T) {
 		t.Errorf("expected one TYPE line per metric family:\n%s", out)
 	}
 }
+
+func TestNodeResponseBudgetCompactsDestinationsAndPreservesTotals(t *testing.T) {
+	previous := procRoot
+	procRoot = fakeProc(t)
+	t.Cleanup(func() { procRoot = previous })
+	pods := map[string]podInfo{
+		"aaaaaaaa-1111-2222-3333-444444444444": {Namespace: "test", Name: "busy", App: "app"},
+	}
+	full, err := collectNodeMetrics(context.Background(), pods)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := len(full) - 1
+	compact, err := collectNodeMetricsWithBudget(context.Background(), pods, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels := `namespace="test",pod_name="busy",app="app"`
+	for _, want := range []string{
+		`port_total{` + labels + `} 28232`,
+		`port_usage{` + labels + `} 0.010626`,
+		`port_used{` + labels + `,remote_addr="OTHER",state="ESTABLISHED"} 1`,
+		`port_collector_detail_limited{` + labels + `} 1`,
+		`port_collector_pods{result="collected"} 1`,
+	} {
+		if !strings.Contains(compact, want) {
+			t.Errorf("missing %q in compact response:\n%s", want, compact)
+		}
+	}
+	if len(compact) > budget {
+		t.Fatalf("response size %d exceeds budget %d", len(compact), budget)
+	}
+}
+
+func TestNodeResponseBudgetPreservesOtherPodsAndReportsOmissions(t *testing.T) {
+	previous := procRoot
+	procRoot = fakeProc(t)
+	t.Cleanup(func() { procRoot = previous })
+	uidA, uidB := "aaaaaaaa-1111-2222-3333-444444444444", "bbbbbbbb-1111-2222-3333-444444444444"
+	b := podInfo{Namespace: "test", Name: "healthy", App: "app"}
+	healthy, err := collectNodeMetrics(context.Background(), map[string]podInfo{uidB: b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limited, err := collectNodeMetricsWithBudget(context.Background(), map[string]podInfo{
+		uidA: {Namespace: "test", Name: "busy", App: "app"}, uidB: b,
+	}, len(healthy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(limited, `port_total{namespace="test",pod_name="healthy",app="app"}`) || !strings.Contains(limited, `port_collector_pods{result="response_limited"} 1`) {
+		t.Fatalf("healthy Pod or omission diagnostic lost:\n%s", limited)
+	}
+	if len(limited) > len(healthy) {
+		t.Fatal("response budget exceeded")
+	}
+}
+
+func TestNodePodReadFailureDoesNotDiscardHealthyPods(t *testing.T) {
+	previous := procRoot
+	procRoot = fakeProc(t)
+	t.Cleanup(func() { procRoot = previous })
+	writeFile(t, filepath.Join(procRoot, "100/net/tcp"), "invalid table\n")
+	out, err := collectNodeMetrics(context.Background(), map[string]podInfo{
+		"aaaaaaaa-1111-2222-3333-444444444444": {Namespace: "test", Name: "broken"},
+		"bbbbbbbb-1111-2222-3333-444444444444": {Namespace: "test", Name: "healthy"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `pod_name="healthy"`) || !strings.Contains(out, `port_collector_pods{result="missing"} 1`) {
+		t.Fatalf("Pod read failure affected healthy data:\n%s", out)
+	}
+}

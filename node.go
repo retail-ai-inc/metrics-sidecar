@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -104,6 +105,37 @@ func (f *metricFamily) writeTo(b *strings.Builder) {
 }
 
 func collectNodeMetrics(ctx context.Context, pods map[string]podInfo) (string, error) {
+	// Leave room for the discovery health metrics appended by the caller.
+	return collectNodeMetricsWithBudget(ctx, pods, (16<<20)-1024)
+}
+
+type podMetricSamples struct {
+	total, used, usage, overflow, detail string
+}
+
+func (s podMetricSamples) size() int {
+	return len(s.total) + len(s.used) + len(s.usage) + len(s.overflow) + len(s.detail)
+}
+
+func renderPodSamples(labels string, groups map[string]map[string]int, total, overflow, detail int) podMetricSamples {
+	var used strings.Builder
+	count := 0
+	for addr, states := range groups {
+		for state, n := range states {
+			count += n
+			fmt.Fprintf(&used, "port_used{%s,remote_addr=%q,state=%q} %d\n", labels, addr, state, n)
+		}
+	}
+	return podMetricSamples{
+		total:    fmt.Sprintf("port_total{%s} %d\n", labels, total),
+		used:     used.String(),
+		usage:    fmt.Sprintf("port_usage{%s} %f\n", labels, float32(count)*100/float32(total)),
+		overflow: fmt.Sprintf("port_collector_overflow_connections{%s} %d\n", labels, overflow),
+		detail:   fmt.Sprintf("port_collector_detail_limited{%s} %d\n", labels, detail),
+	}
+}
+
+func collectNodeMetricsWithBudget(ctx context.Context, pods map[string]podInfo, maxBytes int) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -116,14 +148,36 @@ func collectNodeMetrics(ctx context.Context, pods map[string]podInfo) (string, e
 	used := &metricFamily{name: "port_used", help: "Used Local Port Count"}
 	usage := &metricFamily{name: "port_usage", help: "Local Port Usage Percentage"}
 	collector := &metricFamily{name: "port_collector_pods", help: "Pods on this node by collection result"}
-	overflow := &metricFamily{name: "port_collector_overflow_connections", help: "Connections aggregated because the destination budget was exceeded"}
+	overflow := &metricFamily{name: "port_collector_overflow_connections", help: "Connections aggregated because a destination or response budget was exceeded"}
+	detail := &metricFamily{name: "port_collector_detail_limited", help: "Destination detail was reduced by a destination or response budget"}
+	families := []*metricFamily{total, used, usage, collector, overflow, detail}
+	// Reserve exact family headers and enough room for the worst-case diagnostic
+	// counts, so response pressure cannot discard every Pod's metrics with a 503.
+	var headers strings.Builder
+	for _, family := range families {
+		family.writeTo(&headers)
+	}
+	reserve := headers.Len()
+	for _, result := range []string{"collected", "missing", "response_limited"} {
+		reserve += len(fmt.Sprintf("port_collector_pods{result=%q} %d\n", result, len(pods)))
+	}
+	if maxBytes < reserve {
+		return "", fmt.Errorf("response budget is too small for collection diagnostics")
+	}
+	remaining := maxBytes - reserve
 
 	pids, err := findPodPIDs(ctx, pods)
 	if err != nil {
 		return "", err
 	}
-	collected, missing := 0, 0
-	for uid, p := range pods {
+	collected, missing, responseLimited := 0, 0, 0
+	uids := make([]string, 0, len(pods))
+	for uid := range pods {
+		uids = append(uids, uid)
+	}
+	sort.Strings(uids)
+	for _, uid := range uids {
+		p := pods[uid]
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
@@ -138,33 +192,42 @@ func collectNodeMetrics(ctx context.Context, pods map[string]podInfo) (string, e
 			missing++
 			continue
 		}
-		collected++
-
 		podLabels := fmt.Sprintf(`namespace=%q,pod_name=%q,app=%q`, p.Namespace, p.Name, p.App)
-		portUsedCount := 0
 		groups, overflowCount, err := groupConnections(ctx, conns, maxRemoteDestinations)
 		if err != nil {
 			return "", err
 		}
-		for remoteAddr, m := range groups {
-			for state, v := range m {
-				portUsedCount += v
-				used.add(fmt.Sprintf(`%s,remote_addr="%s",state="%s"`, podLabels, remoteAddr, state), v)
+		detailLimited := 0
+		if overflowCount > 0 {
+			detailLimited = 1
+		}
+		samples := renderPodSamples(podLabels, groups, portTotalCount, overflowCount, detailLimited)
+		if samples.size() > remaining {
+			// Preserve this Pod's totals by compacting its destinations into OTHER.
+			groups, overflowCount, err = groupConnections(ctx, conns, 0)
+			if err != nil {
+				return "", err
 			}
+			samples = renderPodSamples(podLabels, groups, portTotalCount, overflowCount, 1)
 		}
-
-		total.add(podLabels, portTotalCount)
-		overflow.add(podLabels, overflowCount)
-		usage.add(podLabels, fmt.Sprintf("%f", float32(portUsedCount)*100/float32(portTotalCount)))
-		if total.samples.Len()+used.samples.Len()+usage.samples.Len()+overflow.samples.Len() > 16<<20 {
-			return "", fmt.Errorf("node metrics exceed 16 MiB response budget")
+		if samples.size() > remaining {
+			responseLimited++
+			continue
 		}
+		remaining -= samples.size()
+		collected++
+		total.samples.WriteString(samples.total)
+		used.samples.WriteString(samples.used)
+		usage.samples.WriteString(samples.usage)
+		overflow.samples.WriteString(samples.overflow)
+		detail.samples.WriteString(samples.detail)
 	}
 	collector.add(`result="collected"`, collected)
 	collector.add(`result="missing"`, missing)
+	collector.add(`result="response_limited"`, responseLimited)
 
 	var b strings.Builder
-	for _, f := range []*metricFamily{total, used, usage, collector, overflow} {
+	for _, f := range families {
 		f.writeTo(&b)
 	}
 	return b.String(), ctx.Err()

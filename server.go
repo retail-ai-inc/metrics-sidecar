@@ -76,31 +76,55 @@ func newMetricsServer(address string, handler http.Handler) *http.Server {
 	}
 }
 
-// Cache successes and failures, and allow only one collection at a time. A
-// disconnected client cannot start an unbounded background collection goroutine.
+const maxCollectionWaiters = 32
+
+type metricsResult struct {
+	output string
+	err    error
+}
+
+// Collection belongs to the exporter, not to the client which happened to
+// request it first. It still has its own deadline and runs at most once.
+func runMetricsCollection(collect metricsCollector, budget time.Duration) (result metricsResult) {
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			result = metricsResult{err: fmt.Errorf("metrics collection panicked: %v", recovered)}
+		}
+	}()
+	result.output, result.err = collect(ctx)
+	if result.err == nil {
+		result.err = ctx.Err()
+	}
+	return result
+}
+
+// Cache successes and exporter failures. Concurrent cache misses share one
+// collection, with a bounded number of waiters. No lock or collection slot is
+// held while writing a response to a potentially slow client.
 func newMetricsHandler(collect metricsCollector, token string, interval, budget time.Duration) http.Handler {
+	type flight struct {
+		done   chan struct{}
+		result metricsResult
+	}
 	var mu sync.Mutex
 	var lastAttempt time.Time
-	var output string
-	var collectErr error
-	gate := make(chan struct{}, 1)
+	var cached metricsResult
+	var active *flight
+	waiters := make(chan struct{}, maxCollectionWaiters)
 	expected := sha256.Sum256([]byte("Bearer " + token))
-	serveCached := func(w http.ResponseWriter) bool {
-		mu.Lock()
-		fresh := !lastAttempt.IsZero() && time.Since(lastAttempt) < interval
-		result, err := output, collectErr
-		mu.Unlock()
-		if !fresh {
-			return false
+	writeResult := func(w http.ResponseWriter, r *http.Request, result metricsResult) {
+		if r.Context().Err() != nil {
+			return
 		}
-		if err != nil {
+		if result.err != nil {
 			w.Header().Set("Retry-After", "5")
 			http.Error(w, "metrics collection failed", http.StatusServiceUnavailable)
 		} else {
 			w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-			io.WriteString(w, result)
+			io.WriteString(w, result.output)
 		}
-		return true
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -125,31 +149,48 @@ func newMetricsHandler(collect metricsCollector, token string, interval, budget 
 			w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 			return
 		}
-		if serveCached(w) {
-			return
-		}
-		select {
-		case gate <- struct{}{}:
-			defer func() { <-gate }()
-		default:
-			w.Header().Set("Retry-After", "5")
-			http.Error(w, "collection in progress", http.StatusServiceUnavailable)
-			return
-		}
-		if !serveCached(w) {
-			ctx, cancel := context.WithTimeout(r.Context(), budget)
-			result, err := collect(ctx)
-			if err == nil {
-				err = ctx.Err()
-			}
-			cancel()
-			mu.Lock()
-			output, collectErr, lastAttempt = result, err, time.Now()
+		mu.Lock()
+		if !lastAttempt.IsZero() && time.Since(lastAttempt) < interval {
+			result := cached
 			mu.Unlock()
-			if err != nil {
-				log.Printf("Metrics collection failed: %v", err)
-			}
-			serveCached(w)
+			writeResult(w, r, result)
+			return
 		}
+		if active != nil {
+			pending := active
+			select {
+			case waiters <- struct{}{}:
+				mu.Unlock()
+			default:
+				mu.Unlock()
+				w.Header().Set("Retry-After", "5")
+				http.Error(w, "too many collection waiters", http.StatusServiceUnavailable)
+				return
+			}
+			select {
+			case <-r.Context().Done():
+				<-waiters
+				return
+			case <-pending.done:
+				<-waiters
+				writeResult(w, r, pending.result)
+			}
+			return
+		}
+		pending := &flight{done: make(chan struct{})}
+		active = pending
+		mu.Unlock()
+
+		result := runMetricsCollection(collect, budget)
+		mu.Lock()
+		cached, lastAttempt = result, time.Now()
+		pending.result = result
+		active = nil
+		close(pending.done)
+		mu.Unlock()
+		if result.err != nil {
+			log.Printf("Metrics collection failed: %v", result.err)
+		}
+		writeResult(w, r, result)
 	})
 }

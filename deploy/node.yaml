@@ -1,3 +1,6 @@
+# Reference example for installations without an existing collector deployment.
+# If the collector is already deployed through Helm, update that chart instead;
+# do not apply this manifest alongside it, which would create a second collector.
 # Replace the image reference before applying. The namespace needs an explicit
 # hostPID admission exception; do not grant this exception to application Pods.
 apiVersion: v1

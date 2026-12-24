@@ -49,21 +49,28 @@ func TestPodListResponseBudget(t *testing.T) {
 	}
 }
 
-func TestPodCacheRequiresFreshSuccessfulRefresh(t *testing.T) {
+func TestPodCacheServesKnownPodsWithVisibleStaleness(t *testing.T) {
 	c := &podCache{pods: map[string]podInfo{"a": {Name: "a"}}}
 	if _, err := c.snapshot(); err == nil {
 		t.Fatal("uninitialized cache accepted")
 	}
 	c.lastSuccess = time.Now().Add(-3 * time.Minute)
-	if _, err := c.snapshot(); err == nil {
-		t.Fatal("stale cache accepted")
+	snapshot, err := c.snapshot()
+	if err != nil || snapshot.pods["a"].Name != "a" {
+		t.Fatalf("known Pods lost during API outage: %v", err)
+	}
+	if !strings.Contains(snapshot.discoveryMetrics(time.Now()), "port_collector_pod_cache_stale 1\n") {
+		t.Fatal("stale discovery not exposed")
 	}
 	c.lastSuccess = time.Now()
-	pods, err := c.snapshot()
-	if err != nil || pods["a"].Name != "a" {
-		t.Fatalf("fresh snapshot: %v %v", pods, err)
+	snapshot, err = c.snapshot()
+	if err != nil || snapshot.pods["a"].Name != "a" {
+		t.Fatalf("fresh snapshot: %v %v", snapshot.pods, err)
 	}
-	delete(pods, "a")
+	if !strings.Contains(snapshot.discoveryMetrics(time.Now()), "port_collector_pod_cache_stale 0\n") {
+		t.Fatal("fresh discovery marked stale")
+	}
+	delete(snapshot.pods, "a")
 	if len(c.pods) != 1 {
 		t.Fatal("snapshot mutated the cache")
 	}

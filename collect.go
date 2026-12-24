@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -94,8 +95,43 @@ func parseTCPConnections(ctx context.Context, r io.Reader) ([]tcpConnection, err
 // groupConnections groups TCP connections by "remote addr" and "state".
 // Connections whose remote port is a temporary port are counted together as OTHER.
 func groupConnections(ctx context.Context, conns []tcpConnection, limit int) (map[string]map[string]int, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	if limit < 0 {
+		return nil, 0, fmt.Errorf("destination limit must not be negative")
+	}
+	// The TCP input is byte-bounded. Rank destinations by current connection
+	// count so a late-arriving busy destination cannot be hidden by table order.
+	totals := map[string]int{}
+	if limit > 0 {
+		for _, c := range conns {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			if c.RemPort < 32768 {
+				totals[remoteAddress(c)]++
+			}
+		}
+	}
+	destinations := make([]string, 0, len(totals))
+	for destination := range totals {
+		destinations = append(destinations, destination)
+	}
+	sort.Slice(destinations, func(i, j int) bool {
+		if totals[destinations[i]] != totals[destinations[j]] {
+			return totals[destinations[i]] > totals[destinations[j]]
+		}
+		return destinations[i] < destinations[j]
+	})
+	if len(destinations) > limit {
+		destinations = destinations[:limit]
+	}
 	portStatistics := map[string]map[string]int{}
 	portStatistics["OTHER"] = make(map[string]int)
+	for _, destination := range destinations {
+		portStatistics[destination] = make(map[string]int)
+	}
 	overflow := 0
 	for _, c := range conns {
 		if err := ctx.Err(); err != nil {
@@ -106,18 +142,11 @@ func groupConnections(ctx context.Context, conns []tcpConnection, limit int) (ma
 			portState = stateArray[c.St]
 		}
 		if c.RemPort < 32768 {
-			portName := portNameMap[c.RemPort]
-			if "" == portName {
-				portName = "unknown"
-			}
-			remoteAddr := fmt.Sprintf("%s [%d:%s]", c.RemAddr, c.RemPort, portName)
+			remoteAddr := remoteAddress(c)
 			if portStatistics[remoteAddr] == nil {
-				if len(portStatistics)-1 >= limit {
-					portStatistics["OTHER"][portState]++
-					overflow++
-					continue
-				}
-				portStatistics[remoteAddr] = make(map[string]int)
+				portStatistics["OTHER"][portState]++
+				overflow++
+				continue
 			}
 			portStatistics[remoteAddr][portState] += 1
 		} else { // temporary remote ports
@@ -126,4 +155,12 @@ func groupConnections(ctx context.Context, conns []tcpConnection, limit int) (ma
 	}
 
 	return portStatistics, overflow, nil
+}
+
+func remoteAddress(c tcpConnection) string {
+	name := portNameMap[c.RemPort]
+	if name == "" {
+		name = "unknown"
+	}
+	return fmt.Sprintf("%s [%d:%s]", c.RemAddr, c.RemPort, name)
 }

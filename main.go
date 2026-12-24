@@ -217,7 +217,11 @@ func main() {
 			if err != nil {
 				return "", err
 			}
-			return collectNodeMetrics(ctx, snapshot)
+			output, err := collectNodeMetrics(ctx, snapshot.pods)
+			if err != nil {
+				return "", err
+			}
+			return output + snapshot.discoveryMetrics(time.Now()), nil
 		}
 	default:
 		log.Fatalf("Unknown MODE %q, expected sidecar or node.", mode)
