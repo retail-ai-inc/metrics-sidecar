@@ -22,11 +22,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/prometheus/procfs"
@@ -105,78 +107,75 @@ func getPodName() string {
 	return hostname
 }
 
-func getPortTotalCount() int {
-	portTotalCount := 1
+func getPortTotalCount() (int, error) {
 	procFS, err := procfs.NewFS(procRoot)
 	if err != nil {
-		log.Println("Failed to read /proc.")
-		return portTotalCount
+		return 0, fmt.Errorf("open procfs: %w", err)
 	}
 
 	portsArr, err := procFS.SysctlStrings("net/ipv4/ip_local_port_range")
 	if err != nil {
-		log.Println("Failed to read local port range.")
-		return portTotalCount
+		return 0, fmt.Errorf("read local port range: %w", err)
 	}
-	if len(portsArr) < 2 {
-		log.Println("Incorrect format of local port range.")
-		return portTotalCount
+	if len(portsArr) != 2 {
+		return 0, fmt.Errorf("invalid local port range")
 	}
 
 	firstPort, err := strconv.Atoi(portsArr[0])
 	if err != nil {
-		log.Println("Failed to read first local port number.")
-		return portTotalCount
+		return 0, fmt.Errorf("invalid first local port: %w", err)
 	}
 	lastPort, err := strconv.Atoi(portsArr[1])
 	if err != nil {
-		log.Println("Failed to read last local port number.")
-		return portTotalCount
+		return 0, fmt.Errorf("invalid last local port: %w", err)
 	}
-	portTotalCount = lastPort - firstPort + 1
-	return portTotalCount
+	if firstPort < 1 || lastPort > 65535 || firstPort > lastPort {
+		return 0, fmt.Errorf("invalid local port range")
+	}
+	return lastPort - firstPort + 1, nil
 }
 
-func getPortUsed() map[string]map[string]int {
-	portStatistics := map[string]map[string]int{}
-
-	procFS, err := procfs.NewFS(procRoot)
+func getPortUsed(ctx context.Context) (map[string]map[string]int, int, error) {
+	netTCP, err := readTCPConnections(ctx, filepath.Join(procRoot, "net/tcp"))
 	if err != nil {
-		log.Println("Failed to read /proc.")
-		return portStatistics
+		return nil, 0, fmt.Errorf("read TCP connections: %w", err)
 	}
 
-	netTCP, err := procFS.NetTCP()
-	if err != nil {
-		log.Println("Failed to get proc/net/tcp information.")
-		return portStatistics
-	}
-
-	return groupConnections(netTCP)
+	return groupConnections(ctx, netTCP, maxRemoteDestinations)
 }
 
-func metricsHandler(w http.ResponseWriter, r *http.Request) {
+func collectSidecarMetrics(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	podName := getPodName()
 
 	// total port count
-	portTotalCount := getPortTotalCount()
+	portTotalCount, err := getPortTotalCount()
+	if err != nil {
+		return "", err
+	}
 	portTotalOutputFormat := `
 # HELP port_total Total Local Port Count
 # TYPE port_total gauge
 port_total{pod_name="%s"} %d
 # HELP port_used Used Local Port Count
 # TYPE port_used gauge`
-	output := fmt.Sprintf(portTotalOutputFormat, podName, portTotalCount)
+	var output strings.Builder
+	fmt.Fprintf(&output, portTotalOutputFormat, podName, portTotalCount)
 
 	// used port count for every remote addr
-	portUsedStatistics := getPortUsed()
+	portUsedStatistics, overflow, err := getPortUsed(ctx)
+	if err != nil {
+		return "", err
+	}
 	portUsedCount := 0
 	portUsedOutputFormat := `
 port_used{pod_name="%s",remote_addr="%s",state="%s"} %d`
 	for remoteAddr, m := range portUsedStatistics {
 		for state, v := range m {
 			portUsedCount += v
-			output += fmt.Sprintf(portUsedOutputFormat, podName, remoteAddr, state, v)
+			fmt.Fprintf(&output, portUsedOutputFormat, podName, remoteAddr, state, v)
 		}
 	}
 
@@ -186,22 +185,23 @@ port_used{pod_name="%s",remote_addr="%s",state="%s"} %d`
 # HELP port_usage Local Port Usage Percentage
 # TYPE port_usage gauge
 port_usage{pod_name="%s"} %f`
-	output += fmt.Sprintf(portUsageOutputFormat, podName, portUsage)
-
-	w.Write([]byte(output))
+	fmt.Fprintf(&output, portUsageOutputFormat, podName, portUsage)
+	fmt.Fprintf(&output, "\n# HELP port_collector_overflow_connections Connections aggregated because the destination budget was exceeded\n# TYPE port_collector_overflow_connections gauge\nport_collector_overflow_connections{pod_name=%q} %d\n", podName, overflow)
+	return output.String(), ctx.Err()
 }
 
 func main() {
-	port := os.Getenv("METRICS_SIDECAR_PORT")
-	if "" == port {
-		port = "9999"
+	cfg, err := loadServerConfig()
+	if err != nil {
+		log.Fatal(err)
 	}
+	var collect metricsCollector
 
 	// MODE=sidecar (default): runs inside an app Pod and reports that Pod only.
 	// MODE=node: runs as a DaemonSet with hostPID and reports every Pod on the node.
 	switch mode := os.Getenv("MODE"); mode {
 	case "", "sidecar":
-		http.HandleFunc("/metrics", metricsHandler)
+		collect = collectSidecarMetrics
 	case "node":
 		nodeName := os.Getenv("NODE_NAME")
 		if "" == nodeName {
@@ -212,10 +212,22 @@ func main() {
 			log.Fatal(err)
 		}
 		go pods.run(30 * time.Second)
-		http.HandleFunc("/metrics", nodeMetricsHandler(pods))
+		collect = func(ctx context.Context) (string, error) {
+			snapshot, err := pods.snapshot()
+			if err != nil {
+				return "", err
+			}
+			return collectNodeMetrics(ctx, snapshot)
+		}
 	default:
 		log.Fatalf("Unknown MODE %q, expected sidecar or node.", mode)
 	}
 
-	http.ListenAndServe("0.0.0.0:"+port, nil)
+	server := newMetricsServer(cfg.address, newMetricsHandler(collect, cfg.token, 5*time.Second, 10*time.Second))
+	if cfg.certFile != "" {
+		err = server.ListenAndServeTLS(cfg.certFile, cfg.keyFile)
+	} else {
+		err = server.ListenAndServe()
+	}
+	log.Fatal(err)
 }

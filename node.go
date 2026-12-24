@@ -1,16 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
-
-	"github.com/prometheus/procfs"
 )
 
 // Matches the Pod UID in both cgroup layouts:
@@ -29,14 +27,19 @@ func podUIDFromCgroup(cgroup []byte) string {
 
 // findPodPIDs walks procRoot and returns one PID per wanted Pod UID. All
 // containers in a Pod share one network namespace, so any of its PIDs will do.
-func findPodPIDs(wanted map[string]podInfo) map[string]int {
+func findPodPIDs(ctx context.Context, wanted map[string]podInfo) (map[string]int, error) {
 	pids := map[string]int{}
+	if len(wanted) == 0 {
+		return pids, ctx.Err()
+	}
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
-		log.Println("Failed to read", procRoot, err)
-		return pids
+		return nil, fmt.Errorf("read procfs: %w", err)
 	}
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil {
 			continue
@@ -56,18 +59,34 @@ func findPodPIDs(wanted map[string]podInfo) map[string]int {
 			break
 		}
 	}
-	return pids
+	return pids, nil
 }
 
 // readPodConns reads IPv4 connections from the network namespace of pid, like sidecar mode.
 // tcp6 is skipped: our Pods have no IPv6 peers, so it only holds `::` listeners and IPv4-mapped
 // inbound connections, which in istio Pods duplicate the envoy side already counted in tcp.
-func readPodConns(pid int) (procfs.NetTCP, error) {
-	fs, err := procfs.NewFS(filepath.Join(procRoot, strconv.Itoa(pid)))
+func readPodConns(ctx context.Context, pid int, uid string) ([]tcpConnection, error) {
+	checkIdentity := func() error {
+		cgroup, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cgroup"))
+		if err != nil {
+			return err
+		}
+		if podUIDFromCgroup(cgroup) != uid {
+			return fmt.Errorf("process Pod identity changed")
+		}
+		return nil
+	}
+	if err := checkIdentity(); err != nil {
+		return nil, err
+	}
+	conns, err := readTCPConnections(ctx, filepath.Join(procRoot, strconv.Itoa(pid), "net/tcp"))
 	if err != nil {
 		return nil, err
 	}
-	return fs.NetTCP()
+	if err := checkIdentity(); err != nil {
+		return nil, err
+	}
+	return conns, nil
 }
 
 type metricFamily struct {
@@ -84,29 +103,36 @@ func (f *metricFamily) writeTo(b *strings.Builder) {
 	b.WriteString(f.samples.String())
 }
 
-func nodeMetricsHandler(cache *podCache) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(collectNodeMetrics(cache.snapshot())))
+func collectNodeMetrics(ctx context.Context, pods map[string]podInfo) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-}
-
-func collectNodeMetrics(pods map[string]podInfo) string {
-	portTotalCount := getPortTotalCount()
+	portTotalCount, err := getPortTotalCount()
+	if err != nil {
+		return "", err
+	}
 
 	total := &metricFamily{name: "port_total", help: "Total Local Port Count"}
 	used := &metricFamily{name: "port_used", help: "Used Local Port Count"}
 	usage := &metricFamily{name: "port_usage", help: "Local Port Usage Percentage"}
 	collector := &metricFamily{name: "port_collector_pods", help: "Pods on this node by collection result"}
+	overflow := &metricFamily{name: "port_collector_overflow_connections", help: "Connections aggregated because the destination budget was exceeded"}
 
-	pids := findPodPIDs(pods)
+	pids, err := findPodPIDs(ctx, pods)
+	if err != nil {
+		return "", err
+	}
 	collected, missing := 0, 0
 	for uid, p := range pods {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		pid, ok := pids[uid]
 		if !ok {
 			missing++
 			continue
 		}
-		conns, err := readPodConns(pid)
+		conns, err := readPodConns(ctx, pid, uid)
 		if err != nil {
 			log.Printf("Failed to read connections of %s/%s (pid %d): %v", p.Namespace, p.Name, pid, err)
 			missing++
@@ -114,9 +140,13 @@ func collectNodeMetrics(pods map[string]podInfo) string {
 		}
 		collected++
 
-		podLabels := fmt.Sprintf(`namespace="%s",pod_name="%s",app="%s"`, p.Namespace, p.Name, p.App)
+		podLabels := fmt.Sprintf(`namespace=%q,pod_name=%q,app=%q`, p.Namespace, p.Name, p.App)
 		portUsedCount := 0
-		for remoteAddr, m := range groupConnections(conns) {
+		groups, overflowCount, err := groupConnections(ctx, conns, maxRemoteDestinations)
+		if err != nil {
+			return "", err
+		}
+		for remoteAddr, m := range groups {
 			for state, v := range m {
 				portUsedCount += v
 				used.add(fmt.Sprintf(`%s,remote_addr="%s",state="%s"`, podLabels, remoteAddr, state), v)
@@ -124,14 +154,18 @@ func collectNodeMetrics(pods map[string]podInfo) string {
 		}
 
 		total.add(podLabels, portTotalCount)
+		overflow.add(podLabels, overflowCount)
 		usage.add(podLabels, fmt.Sprintf("%f", float32(portUsedCount)*100/float32(portTotalCount)))
+		if total.samples.Len()+used.samples.Len()+usage.samples.Len()+overflow.samples.Len() > 16<<20 {
+			return "", fmt.Errorf("node metrics exceed 16 MiB response budget")
+		}
 	}
 	collector.add(`result="collected"`, collected)
 	collector.add(`result="missing"`, missing)
 
 	var b strings.Builder
-	for _, f := range []*metricFamily{total, used, usage, collector} {
+	for _, f := range []*metricFamily{total, used, usage, collector, overflow} {
 		f.writeTo(&b)
 	}
-	return b.String()
+	return b.String(), ctx.Err()
 }

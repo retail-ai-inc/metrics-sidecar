@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,7 +72,10 @@ func TestCollectNodeMetrics(t *testing.T) {
 		"bbbbbbbb-1111-2222-3333-444444444444": {Namespace: "gulab", Name: "gulab-1", App: "gulab"},
 		"cccccccc-1111-2222-3333-444444444444": {Namespace: "gulab", Name: "gone", App: "gulab"},
 	}
-	out := collectNodeMetrics(pods)
+	out, err := collectNodeMetrics(context.Background(), pods)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	a := `namespace="monaka",pod_name="monaka-1",app="monaka"`
 	for _, want := range []string{
