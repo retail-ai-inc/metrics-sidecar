@@ -1,0 +1,6 @@
+.git
+.github
+static
+SECURITY_REVIEW.md
+*.test
+bin

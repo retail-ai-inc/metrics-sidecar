@@ -12,7 +12,7 @@
 #
 # Reference: https://github.com/GoogleContainerTools/distroless/blob/main/base/README.md
 
-FROM golang:1.27.3 AS builder
+FROM golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS builder
 
 COPY go.mod /go/metrics-sidecar/
 COPY go.sum /go/metrics-sidecar/
@@ -20,13 +20,16 @@ COPY *.go /go/metrics-sidecar/
 
 WORKDIR /go/metrics-sidecar/
 
-RUN go build -ldflags="-s -w" -o bin/metrics-sidecar .
+RUN go test -race ./... && go vet ./...
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/metrics-sidecar .
 
-FROM gcr.io/distroless/base
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 LABEL maintainer="Zhang Debo <zhang_debo@c.tre-inc.com>"
 
 COPY --from=builder /go/metrics-sidecar/bin/metrics-sidecar /metrics-sidecar
+
+USER 65532:65532
 
 EXPOSE 9999
 

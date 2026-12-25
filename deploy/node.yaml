@@ -1,0 +1,130 @@
+# Reference example for installations without an existing collector deployment.
+# If the collector is already deployed through Helm, update that chart instead;
+# do not apply this manifest alongside it, which would create a second collector.
+# Replace the image reference before applying. The namespace needs an explicit
+# hostPID admission exception; do not grant this exception to application Pods.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: metrics-sidecar
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: port-collector
+  namespace: metrics-sidecar
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: port-collector
+rules:
+- apiGroups: [""]
+  resources: [pods]
+  verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: port-collector
+subjects:
+- kind: ServiceAccount
+  name: port-collector
+  namespace: metrics-sidecar
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: port-collector
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: port-collector
+  namespace: metrics-sidecar
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: port-collector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: port-collector
+    spec:
+      serviceAccountName: port-collector
+      hostPID: true
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: collector
+        image: asia.gcr.io/REPLACE_PROJECT/metrics-sidecar@sha256:REPLACE_DIGEST
+        securityContext:
+          # Node mode reads processes owned by other UIDs. Validate procfs
+          # permissions in staging; never work around failures with privileged.
+          runAsUser: 0
+          runAsGroup: 0
+          runAsNonRoot: false
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: "1"
+            memory: 256Mi
+        env:
+        - name: MODE
+          value: node
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: METRICS_SIDECAR_PORT
+          value: "9900"
+        ports:
+        - containerPort: 9900
+          name: metrics
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: port-collector
+  namespace: metrics-sidecar
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9900"
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: port-collector
+  ports:
+  - name: metrics
+    port: 9900
+    targetPort: metrics
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: port-collector-ingress
+  namespace: metrics-sidecar
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: port-collector
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    # Both selectors must match. Adjust to the actual monitoring namespace and
+    # scraper labels. Requires a CNI which enforces Kubernetes NetworkPolicies.
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
+    ports:
+    - protocol: TCP
+      port: 9900
